@@ -1,0 +1,1416 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+import QtQuick.Dialogs as QtDialogs
+import SadiCNC 1.0
+
+ApplicationWindow {
+    id: window
+    width: 420
+    height: 860
+    visible: true
+    title: "Sadi CNC Professional"
+    color: "#101317"
+
+    property color gold: "#D6AD62"
+    property color panel: "#1A2026"
+    property color muted: "#8D98A4"
+    property color line: "#303943"
+    property string activeProjectId: ""
+    property string activeProjectName: ""
+    property string activeCreatedAt: ""
+    property string activeUpdatedAt: ""
+    property var selectedFaceInfo: ({})
+    property var selectedEdgeInfo: ({})
+    property bool edgeSelectionMode: false
+    property bool measurementMode: false
+    property bool circleMeasurementMode: false
+    property bool viewerFullscreen: true
+    property var measurementStart: ({})
+    property string measurementStatus: ""
+    property string measurementResult: ""
+    property string selectionHint: ""
+    property string edgeDiagnosticReport: ""
+
+    function runEdgeDiagnostics() {
+        const snapshot = meshView.diagnosticSnapshot()
+        const importedCount = stepImporter.edgeCount
+        const meshEdgeCount = meshView.edgeCount
+        const pickerCount = edgeNumberPicker.count
+        const checks = []
+        checks.push("عیب‌یاب انتخاب لبه — Sadi CNC")
+        checks.push("مدل STEP بارگذاری شده: " + (stepImporter.loaded ? "بله" : "خیر"))
+        const importerPathCount = stepImporter.meshEdges.length
+        checks.push("تعداد لبه‌های توپولوژیک STEP: " + importedCount)
+        checks.push("تعداد مسیرهای آماده در خروجی STEP: " + importerPathCount)
+        checks.push("تعداد مسیرهای لبه در نمایشگر: " + meshEdgeCount)
+        checks.push("تعداد نقاط مسیرهای لبه: " + snapshot.edgePointCount)
+        checks.push("تعداد گزینه‌های فهرست: " + pickerCount)
+        checks.push("حالت انتخاب لبه: " + (edgeSelectionMode ? "فعال" : "غیرفعال"))
+        checks.push("نمایش شماره لبه‌ها: " + (snapshot.showEdgeNumbers ? "فعال" : "غیرفعال"))
+        checks.push("برچسب‌های واقعاً رسم‌شده: " + snapshot.paintedEdgeLabelCount)
+        checks.push("دفعات رسم نمایشگر: " + snapshot.paintCount)
+        checks.push("اندازه سطح رسم: " + snapshot.paintWidth + " × " + snapshot.paintHeight)
+
+        const problems = []
+        if (!stepImporter.loaded)
+            problems.push("فایل STEP بارگذاری نشده است.")
+        if (importedCount === 0)
+            problems.push("از فایل STEP هیچ لبه قابل استفاده‌ای استخراج نشده است.")
+        if (!snapshot.hasModel)
+            problems.push("مش سه‌بعدی به نمایشگر تحویل نشده است.")
+        if (meshEdgeCount !== importedCount)
+            problems.push("تعداد لبه‌های واردشده و نمایشگر یکسان نیست.")
+        if (pickerCount !== meshEdgeCount)
+            problems.push("فهرست شماره لبه‌ها با تعداد لبه‌های نمایشگر هماهنگ نیست.")
+        if (!edgeSelectionMode)
+            problems.push("حالت انتخاب لبه فعال نیست.")
+        // Edge labels are intentionally disabled to keep the model readable;
+        // edge count and picker synchronization are the relevant checks.
+        if (snapshot.paintWidth < 2 || snapshot.paintHeight < 2)
+            problems.push("سطح رسم سه‌بعدی اندازه معتبر ندارد.")
+
+        checks.push("")
+        checks.push(problems.length ? "نتیجه: " + problems.length + " مورد نیازمند بررسی" : "نتیجه: همه آزمون‌های قابل بررسی موفق بودند.")
+        for (let i = 0; i < problems.length; ++i)
+            checks.push((i + 1) + ". " + problems[i])
+        edgeDiagnosticReport = checks.join("\n")
+    }
+
+    function repairEdgeSelection() {
+        if (!stepImporter.loaded || stepImporter.edgeCount <= 0) {
+            edgeDiagnosticReport += "\n\nتعمیر خودکار انجام نشد: ابتدا یک فایل STEP معتبر با لبه قابل استفاده بارگذاری کن."
+            return
+        }
+        if (!meshView.hasModel)
+            meshView.setMesh(stepImporter.meshVertices)
+        meshView.setEdges(stepImporter.meshEdges)
+        edgeSelectionMode = true
+        meshView.showEdgeNumbers = false
+        meshView.setSelectedTriangle(-1)
+        meshView.setSelectedEdge(0)
+        selectedFaceInfo = ({})
+        selectedEdgeInfo = stepImporter.edgeInfoForIndex(0)
+        selectionHint = "عیب‌یاب اتصال لبه‌ها را دوباره برقرار کرد."
+        edgeDiagnosticReport += "\n\nتلاش تعمیر انجام شد؛ در حال بررسی مجدد..."
+        Qt.callLater(function() { runEdgeDiagnostics() })
+    }
+
+    function resetMeasurement() {
+        measurementStart = ({})
+        measurementStatus = ""
+        measurementResult = ""
+    }
+
+    function openViewer() {
+        viewerDialog.open()
+        Qt.callLater(function() { window.showFullScreen() })
+    }
+
+    function leaveViewer() {
+        if (viewerDialog.visible)
+            viewerDialog.close()
+        window.showNormal()
+    }
+
+    function registerMeasurementTarget(kind, info) {
+        if ((!measurementMode && !circleMeasurementMode) || !info)
+            return
+        const number = kind === "edge" ? Number(info.edgeNumber) : Number(info.faceNumber)
+        if (!Number.isInteger(number) || number < 1) {
+            measurementStatus = "ابتدا یک وجه یا لبه معتبر انتخاب کن."
+            return
+        }
+
+        if (circleMeasurementMode) {
+            const circle = stepImporter.circleInfoForEntity(kind, number - 1)
+            if (circle.valid) {
+                measurementResult = "شعاع R = " + Number(circle.radiusMm).toFixed(3)
+                        + " mm  |  قطر D = " + Number(circle.diameterMm).toFixed(3) + " mm"
+                        + "\n" + circle.centerDescription + ": X " + Number(circle.centerX).toFixed(3)
+                        + "  Y " + Number(circle.centerY).toFixed(3)
+                        + "  Z " + Number(circle.centerZ).toFixed(3) + " mm"
+                measurementStatus = "اندازه‌گیری دایره انجام شد. " + measurementResult
+            } else {
+                measurementResult = ""
+                measurementStatus = circle.error || "دایره‌ای در هندسه انتخاب‌شده تشخیص داده نشد."
+            }
+            return
+        }
+        const target = {
+            kind: kind,
+            index: number - 1,
+            label: kind === "edge" ? "لبه " + number : "وجه " + number
+        }
+        if (!measurementStart.valid) {
+            target.valid = true
+            measurementStart = target
+            measurementResult = ""
+            measurementStatus = target.label + " به‌عنوان هندسه اول ثبت شد؛ هندسه دوم را انتخاب کن."
+            return
+        }
+
+        const result = stepImporter.distanceBetweenEntities(
+                    measurementStart.kind, measurementStart.index, target.kind, target.index)
+        if (result.valid) {
+            measurementResult = "فاصله کمینه " + measurementStart.label + " تا " + target.label
+                    + ": " + Number(result.distanceMm).toFixed(3) + " mm"
+            measurementStatus = measurementResult
+        } else {
+            measurementResult = ""
+            measurementStatus = result.error || "اندازه‌گیری انجام نشد."
+        }
+        measurementStart = ({})
+    }
+
+    function refreshProjects() {
+        projectsModel.clear()
+        const items = projectStore.listProjects()
+        for (let i = 0; i < items.length; ++i)
+            projectsModel.append({ projectId: items[i].id, name: items[i].name, updatedAt: items[i].updatedAt })
+    }
+
+    function setActiveProject(project) {
+        resetMeasurement()
+        if (!project || !project.id)
+            return
+        activeProjectId = project.id
+        activeProjectName = project.name
+        activeCreatedAt = project.createdAt
+        activeUpdatedAt = project.updatedAt
+    }
+
+    function restoreProjectModel(project) {
+        stepImporter.clearModel()
+        meshView.clearMesh()
+        viewerDialog.title = "نمایشگر سه‌بعدی"
+        if (!project || !project.modelPath || project.modelPath.length === 0)
+            return
+        if (stepImporter.importStepPath(project.modelPath)) {
+            meshView.setMesh(stepImporter.meshVertices)
+            meshView.setEdges(stepImporter.meshEdges)
+            selectedFaceInfo = ({})
+            selectedEdgeInfo = ({})
+            viewerDialog.title = "نمایشگر سه‌بعدی — مدل ذخیره‌شده"
+            saveMessage.text = "مدل «" + project.modelName + "» با موفقیت از پروژه بازیابی شد."
+        } else {
+            saveMessage.text = "بازیابی مدل پروژه انجام نشد: " + stepImporter.errorMessage
+        }
+        saveNotice.open()
+    }
+
+    function openSavedProject(projectId) {
+        const project = projectStore.openProject(projectId)
+        if (project && project.id) {
+            setActiveProject(project)
+            projectListDialog.close()
+            restoreProjectModel(project)
+        }
+    }
+
+    ListModel {
+        id: projectsModel
+    }
+
+    Component.onCompleted: refreshProjects()
+
+    Shortcut {
+        sequence: Qt.Key_Back
+        context: Qt.ApplicationShortcut
+        enabled: viewerDialog.visible
+        onActivated: window.leaveViewer()
+    }
+
+    Shortcut {
+        sequence: "Escape"
+        context: Qt.ApplicationShortcut
+        enabled: viewerDialog.visible
+        onActivated: window.leaveViewer()
+    }
+
+    ScrollView {
+        anchors.fill: parent
+        contentWidth: availableWidth
+        clip: true
+
+        ColumnLayout {
+            width: parent.width
+            anchors.margins: 18
+            spacing: 16
+
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 5
+                Text {
+                    text: "میز کار"
+                    color: "#F4F1EA"
+                    font.pixelSize: 27
+                    font.bold: true
+                }
+                Text {
+                    text: "مدیریت پروژه‌های طراحی و آماده‌سازی ماشین‌کاری"
+                    color: window.muted
+                    font.pixelSize: 13
+                    wrapMode: Text.WordWrap
+                    Layout.fillWidth: true
+                }
+            }
+
+            Rectangle {
+                Layout.fillWidth: true
+                Layout.preferredHeight: activeProjectId.length > 0 ? 214 : 190
+                radius: 18
+                color: window.panel
+                border.color: window.line
+
+                ColumnLayout {
+                    anchors.fill: parent
+                    anchors.margins: 18
+                    spacing: 10
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Text {
+                            text: "پروژه فعال"
+                            color: window.muted
+                            font.pixelSize: 12
+                        }
+                        Item { Layout.fillWidth: true }
+                        Text {
+                            text: activeProjectId.length > 0 ? "ذخیره‌شده روی گوشی" : "بدون پروژه"
+                            color: window.gold
+                            font.pixelSize: 10
+                        }
+                    }
+
+                    Text {
+                        Layout.fillWidth: true
+                        text: activeProjectId.length > 0 ? activeProjectName : "هنوز پروژه‌ای باز نشده"
+                        color: "#F0F1F2"
+                        font.pixelSize: 20
+                        font.bold: true
+                        elide: Text.ElideRight
+                    }
+
+                    Text {
+                        Layout.fillWidth: true
+                        text: activeProjectId.length > 0
+                              ? "شناسه پروژه: " + activeProjectId.substring(0, 8)
+                              : "یک پروژه بساز تا اطلاعات پایه آن به‌صورت محلی در گوشی ذخیره شود."
+                        color: window.muted
+                        font.pixelSize: 12
+                        wrapMode: Text.WordWrap
+                    }
+
+                    Item { Layout.fillHeight: true }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+
+                        Button {
+                            text: "پروژه جدید"
+                            Layout.fillWidth: true
+                            implicitHeight: 46
+                            background: Rectangle {
+                                radius: 11
+                                color: window.gold
+                            }
+                            contentItem: Text {
+                                text: parent.text
+                                color: "#17191C"
+                                font.pixelSize: 13
+                                font.bold: true
+                                horizontalAlignment: Text.AlignHCenter
+                                verticalAlignment: Text.AlignVCenter
+                            }
+                            onClicked: {
+                                newProjectName.text = ""
+                                createProjectDialog.open()
+                            }
+                        }
+
+                        Button {
+                            text: "پروژه‌های من"
+                            Layout.fillWidth: true
+                            implicitHeight: 46
+                            background: Rectangle {
+                                radius: 11
+                                color: "#29313A"
+                                border.color: window.gold
+                            }
+                            contentItem: Text {
+                                text: parent.text
+                                color: "#F0E4CC"
+                                font.pixelSize: 13
+                                font.bold: true
+                                horizontalAlignment: Text.AlignHCenter
+                                verticalAlignment: Text.AlignVCenter
+                            }
+                            onClicked: {
+                                refreshProjects()
+                                projectListDialog.open()
+                            }
+                        }
+                    }
+
+                    Button {
+                        visible: activeProjectId.length > 0
+                        text: "ثبت آخرین تغییر / ذخیره پروژه"
+                        Layout.fillWidth: true
+                        implicitHeight: 38
+                        background: Rectangle {
+                            radius: 9
+                            color: "#202A25"
+                            border.color: "#435A49"
+                        }
+                        contentItem: Text {
+                            text: parent.text
+                            color: "#B8D5BD"
+                            font.pixelSize: 12
+                            horizontalAlignment: Text.AlignHCenter
+                            verticalAlignment: Text.AlignVCenter
+                        }
+                        onClicked: {
+                            if (projectStore.touchProject(activeProjectId)) {
+                                const project = projectStore.openProject(activeProjectId)
+                                setActiveProject(project)
+                                refreshProjects()
+                                saveMessage.text = "اطلاعات پروژه ذخیره شد."
+                            } else {
+                                saveMessage.text = "ذخیره پروژه ناموفق بود."
+                            }
+                            saveNotice.open()
+                        }
+                    }
+                }
+            }
+
+            Text {
+                text: "ابزارهای طراحی"
+                color: "#F4F1EA"
+                font.pixelSize: 17
+                font.bold: true
+            }
+
+            Button {
+                text: "بازکردن نمایشگر سه‌بعدی"
+                Layout.fillWidth: true
+                implicitHeight: 50
+                background: Rectangle {
+                    radius: 12
+                    color: "#2A261F"
+                    border.color: window.gold
+                    border.width: 1
+                }
+                contentItem: Text {
+                    text: parent.text
+                    color: "#F0D8AD"
+                    font.pixelSize: 14
+                    font.bold: true
+                    horizontalAlignment: Text.AlignHCenter
+                    verticalAlignment: Text.AlignVCenter
+                }
+                onClicked: window.openViewer()
+            }
+
+            GridLayout {
+                Layout.fillWidth: true
+                columns: 2
+                rowSpacing: 12
+                columnSpacing: 12
+
+                Repeater {
+                    model: [
+                        { title: "نمایشگر سه‌بعدی", detail: "چرخش، بزرگ‌نمایی و جابه‌جایی", symbol: "3D" },
+                        { title: "فایل‌های CAD", detail: "ورود STEP و DXF", symbol: "CAD" },
+                        { title: "آماده‌سازی CAM", detail: "خام‌قطعه و ابزار", symbol: "CAM" },
+                        { title: "تنظیمات ماشین", detail: "محورها و کنترلر", symbol: "CNC" }
+                    ]
+                    delegate: Rectangle {
+                        required property var modelData
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 112
+                        radius: 15
+                        color: window.panel
+                        border.color: window.line
+                        ColumnLayout {
+                            anchors.fill: parent
+                            anchors.margins: 13
+                            spacing: 7
+                            Text {
+                                text: modelData.symbol
+                                color: window.gold
+                                font.pixelSize: 18
+                                font.bold: true
+                            }
+                            Text {
+                                text: modelData.title
+                                color: "#F0F1F2"
+                                font.pixelSize: 13
+                                font.bold: true
+                            }
+                            Text {
+                                text: modelData.detail
+                                color: window.muted
+                                font.pixelSize: 10
+                            }
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                Layout.fillWidth: true
+                height: 1
+                color: window.line
+            }
+
+            Text {
+                Layout.fillWidth: true
+                text: "SADI CNC  •  توسعه مرحله‌ای؛ ایمنی در اولویت"
+                color: window.muted
+                font.pixelSize: 10
+                horizontalAlignment: Text.AlignHCenter
+                wrapMode: Text.WordWrap
+            }
+        }
+    }
+
+    Dialog {
+        id: createProjectDialog
+        modal: true
+        anchors.centerIn: parent
+        width: Math.min(window.width - 36, 360)
+        title: "ایجاد پروژه جدید"
+        standardButtons: Dialog.Save | Dialog.Cancel
+
+        onAccepted: {
+            const project = projectStore.createProject(newProjectName.text)
+            if (project && project.id) {
+                setActiveProject(project)
+                stepImporter.clearModel()
+                meshView.clearMesh()
+                viewerDialog.title = "نمایشگر سه‌بعدی"
+                refreshProjects()
+                projectCreatedNotice.open()
+            } else {
+                projectErrorNotice.open()
+            }
+        }
+
+        contentItem: ColumnLayout {
+            spacing: 10
+            Text {
+                text: "برای پروژه یک نام مشخص انتخاب کن."
+                color: "#D8DDE2"
+                wrapMode: Text.WordWrap
+                Layout.fillWidth: true
+            }
+            TextField {
+                id: newProjectName
+                Layout.fillWidth: true
+                placeholderText: "مثلاً: قطعه فلنج"
+                color: "#FFFFFF"
+                selectByMouse: true
+                onAccepted: createProjectDialog.accept()
+            }
+        }
+
+        background: Rectangle {
+            color: "#20262D"
+            radius: 14
+            border.color: window.gold
+        }
+    }
+
+    Dialog {
+        id: projectListDialog
+        modal: true
+        anchors.centerIn: parent
+        width: Math.min(window.width - 28, 380)
+        height: Math.min(window.height - 100, 520)
+        title: "پروژه‌های ذخیره‌شده"
+        standardButtons: Dialog.Close
+
+        contentItem: ColumnLayout {
+            spacing: 8
+            Text {
+                Layout.fillWidth: true
+                text: projectsModel.count === 0
+                      ? "هنوز پروژه‌ای ذخیره نکرده‌ای."
+                      : "برای بازکردن پروژه، آن را انتخاب کن."
+                color: "#B7C0C9"
+                wrapMode: Text.WordWrap
+            }
+            ListView {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                clip: true
+                spacing: 8
+                model: projectsModel
+                delegate: Rectangle {
+                    required property string projectId
+                    required property string name
+                    required property string updatedAt
+                    width: ListView.view.width
+                    height: 66
+                    radius: 10
+                    color: "#29313A"
+                    border.color: window.line
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.margins: 10
+                        Text {
+                            Layout.fillWidth: true
+                            text: name
+                            color: "#F2F3F4"
+                            font.pixelSize: 14
+                            font.bold: true
+                            elide: Text.ElideRight
+                        }
+                        Button {
+                            text: "بازکردن"
+                            onClicked: window.openSavedProject(projectId)
+                        }
+                    }
+                }
+            }
+        }
+
+        background: Rectangle {
+            color: "#20262D"
+            radius: 14
+            border.color: window.gold
+        }
+    }
+
+    Dialog {
+        id: projectCreatedNotice
+        modal: true
+        anchors.centerIn: parent
+        title: "پروژه ساخته شد"
+        standardButtons: Dialog.Ok
+        contentItem: Text {
+            text: "پروژه روی حافظه داخلی برنامه ذخیره شد. با بازکردن دوباره برنامه نیز در فهرست پروژه‌ها باقی می‌ماند."
+            color: "#E8E9EA"
+            wrapMode: Text.WordWrap
+        }
+        background: Rectangle {
+            color: "#20262D"
+            radius: 14
+            border.color: window.gold
+        }
+    }
+
+    Dialog {
+        id: projectErrorNotice
+        modal: true
+        anchors.centerIn: parent
+        title: "ساخت پروژه انجام نشد"
+        standardButtons: Dialog.Ok
+        contentItem: Text {
+            text: "نام پروژه را وارد کن و دوباره تلاش کن."
+            color: "#E8E9EA"
+            wrapMode: Text.WordWrap
+        }
+        background: Rectangle {
+            color: "#20262D"
+            radius: 14
+            border.color: "#A65B55"
+        }
+    }
+
+    Dialog {
+        id: saveNotice
+        modal: true
+        anchors.centerIn: parent
+        title: "ذخیره پروژه"
+        standardButtons: Dialog.Ok
+        contentItem: Text {
+            id: saveMessage
+            text: ""
+            color: "#E8E9EA"
+            wrapMode: Text.WordWrap
+            padding: 8
+        }
+        background: Rectangle {
+            color: "#20262D"
+            radius: 14
+            border.color: window.gold
+        }
+    }
+    Dialog {
+        id: viewerDialog
+        modal: true
+        x: 0
+        y: 0
+        width: window.width
+        height: window.height
+        padding: 0
+        title: ""
+        header: null
+        footer: null
+        standardButtons: Dialog.NoButton
+        closePolicy: Popup.NoAutoClose
+
+        onOpened: Qt.callLater(function() { window.showFullScreen(); stepImporter.setImmersiveMode(true) })
+        onClosed: { stepImporter.setImmersiveMode(false); window.showNormal() }
+
+        contentItem: Flickable {
+            id: viewerScroll
+            clip: true
+            contentWidth: width
+            contentHeight: viewerColumn.implicitHeight
+            boundsBehavior: Flickable.StopAtBounds
+            flickableDirection: Flickable.VerticalFlick
+            // Let model pointer handlers own gestures inside the 3D viewport;
+            // keep vertical scrolling available everywhere else in the dialog.
+            interactive: !modelTapHandler.pressed
+
+            ScrollBar.vertical: ScrollBar { policy: ScrollBar.AlwaysOff }
+
+            ColumnLayout {
+                id: viewerColumn
+                width: viewerScroll.width
+                spacing: 8
+
+            Button {
+                visible: window.viewerFullscreen
+                text: "بازگشت به منوی اصلی"
+                Layout.fillWidth: true
+                implicitHeight: 40
+                onClicked: window.leaveViewer()
+            }
+
+            Text {
+                Layout.fillWidth: true
+                text: stepImporter.loaded
+                      ? "مدل واردشده: " + stepImporter.modelName
+                      : "برای شروع، یک فایل STEP از حافظه گوشی وارد کن."
+                color: "#B7C0C9"
+                font.pixelSize: 11
+                wrapMode: Text.WordWrap
+            }
+
+            Button {
+                text: "واردکردن فایل STEP"
+                Layout.fillWidth: true
+                implicitHeight: 44
+                background: Rectangle {
+                    radius: 10
+                    color: "#2A261F"
+                    border.color: window.gold
+                }
+                contentItem: Text {
+                    text: parent.text
+                    color: "#F0D8AD"
+                    font.pixelSize: 13
+                    font.bold: true
+                    horizontalAlignment: Text.AlignHCenter
+                    verticalAlignment: Text.AlignVCenter
+                }
+                onClicked: {
+                    if (activeProjectId.length === 0)
+                        projectRequiredNotice.open()
+                    else
+                        stepFileDialog.open()
+                }
+            }
+
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                Button {
+                    Layout.fillWidth: true
+                    implicitHeight: 48
+                    text: window.measurementMode ? "✓ اندازه‌گیری فعال" : "اندازه‌گیری فاصله"
+                    highlighted: window.measurementMode
+                    onClicked: {
+                        window.measurementMode = !window.measurementMode
+                        window.circleMeasurementMode = false
+                        window.resetMeasurement()
+                        window.selectionHint = ""
+                        if (window.measurementMode)
+                            window.measurementStatus = "دو وجه یا لبه را یکی‌یکی انتخاب کن."
+                    }
+                }
+                Button {
+                    Layout.fillWidth: true
+                    implicitHeight: 48
+                    text: window.circleMeasurementMode ? "✓ اندازه‌گیری دایره" : "شعاع و قطر دایره"
+                    highlighted: window.circleMeasurementMode
+                    onClicked: {
+                        window.circleMeasurementMode = !window.circleMeasurementMode
+                        window.measurementMode = false
+                        window.resetMeasurement()
+                        window.selectionHint = ""
+                        if (window.circleMeasurementMode)
+                            window.measurementStatus = "یک لبه دایره‌ای یا وجه استوانه‌ای را انتخاب کن."
+                    }
+                }
+                Button {
+                    Layout.fillWidth: true
+                    implicitHeight: 48
+                    text: "پاک‌کردن اندازه"
+                    enabled: window.measurementMode || window.circleMeasurementMode || window.measurementResult.length > 0
+                    onClicked: window.resetMeasurement()
+                }
+            }
+
+            Button {
+                text: "عیب‌یابی و تعمیر انتخاب لبه"
+                Layout.fillWidth: true
+                implicitHeight: 42
+                onClicked: {
+                    runEdgeDiagnostics()
+                    edgeDiagnosticsDialog.open()
+                    Qt.callLater(function() { runEdgeDiagnostics() })
+                }
+                background: Rectangle {
+                    radius: 10
+                    color: "#202A25"
+                    border.color: "#6E9A76"
+                }
+                contentItem: Text {
+                    text: parent.text
+                    color: "#C3E0C8"
+                    font.pixelSize: 12
+                    font.bold: true
+                    horizontalAlignment: Text.AlignHCenter
+                    verticalAlignment: Text.AlignVCenter
+                }
+            }
+
+            Text {
+                id: modelStatus
+                Layout.fillWidth: true
+                text: stepImporter.loaded ? stepImporter.dimensions : "فرمت ورودی: STEP / STP"
+                color: stepImporter.loaded ? "#A8C9AE" : window.muted
+                font.pixelSize: 11
+                horizontalAlignment: Text.AlignHCenter
+            }
+
+            Button {
+                id: edgeNumberPicker
+                property int count: meshView.edgeCount
+                visible: window.edgeSelectionMode && stepImporter.loaded
+                Layout.fillWidth: true
+                Layout.preferredHeight: 46
+                text: meshView.selectedEdge >= 0
+                      ? "لبه انتخاب‌شده: " + (meshView.selectedEdge + 1) + "  •  تغییر شماره"
+                      : "انتخاب شماره لبه"
+                onClicked: {
+                    // Numeric selection does not need dozens of labels over the model.
+                    meshView.showEdgeNumbers = false
+                    edgePickerPopup.open()
+                }
+                background: Rectangle {
+                    radius: 10
+                    color: "#202A25"
+                    border.color: window.gold
+                }
+                contentItem: Text {
+                    text: edgeNumberPicker.text
+                    color: "#F0D8AD"
+                    font.pixelSize: 13
+                    horizontalAlignment: Text.AlignHCenter
+                    verticalAlignment: Text.AlignVCenter
+                }
+            }
+
+            Popup {
+                id: edgePickerPopup
+                parent: Overlay.overlay
+                modal: true
+                dim: true
+                focus: true
+                closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+                width: Math.min(window.width - 32, 360)
+                height: Math.min(window.height - 120, 440)
+                x: Math.round((parent.width - width) / 2)
+                y: Math.round((parent.height - height) / 2)
+                padding: 14
+
+                function chooseEdge(index) {
+                    if (index < 0 || index >= meshView.edgeCount)
+                        return
+                    meshView.setSelectedEdge(index)
+                    meshView.setSelectedTriangle(-1)
+                    selectedFaceInfo = ({})
+                    selectedEdgeInfo = stepImporter.edgeInfoForIndex(index)
+                    selectionHint = ""
+                    registerMeasurementTarget("edge", selectedEdgeInfo)
+                    edgePickerPopup.close()
+                }
+
+                function chooseTypedEdge() {
+                    // Normalize Persian and Arabic-Indic digits before parsing.
+                    const normalized = String(edgeNumberInput.text)
+                        .replace(/[۰-۹]/g, function(digit) { return String("۰۱۲۳۴۵۶۷۸۹".indexOf(digit)) })
+                        .replace(/[٠-٩]/g, function(digit) { return String("٠١٢٣٤٥٦٧٨٩".indexOf(digit)) })
+                    const number = Number(normalized)
+                    if (normalized.length > 0 && Number.isInteger(number)
+                            && number >= 1 && number <= meshView.edgeCount) {
+                        chooseEdge(number - 1)
+                    } else {
+                        edgeNumberInput.selectAll()
+                        edgeNumberInput.placeholderText = "عدد معتبر بین ۱ تا " + meshView.edgeCount + " وارد کن"
+                    }
+                }
+
+                onOpened: Qt.callLater(function() {
+                    edgeNumberInput.forceActiveFocus()
+                })
+
+                background: Rectangle {
+                    radius: 16
+                    color: "#20262D"
+                    border.color: window.gold
+                }
+
+                contentItem: ColumnLayout {
+                    spacing: 10
+
+                    Text {
+                        Layout.fillWidth: true
+                        text: "انتخاب لبه"
+                        color: window.gold
+                        font.pixelSize: 17
+                        font.bold: true
+                    }
+
+                    TextField {
+                        id: edgeNumberInput
+                        Layout.fillWidth: true
+                        placeholderText: "شماره لبه را وارد کن"
+                        inputMethodHints: Qt.ImhDigitsOnly
+                        // Do not constrain each keystroke with IntValidator: Android
+                        // keyboards may reject the second digit while composing input.
+                        // Validate the complete number only when the user confirms.
+                        maximumLength: 6
+                        color: "#F0F1F2"
+                        onAccepted: edgePickerPopup.chooseTypedEdge()
+                        background: Rectangle {
+                            radius: 9
+                            color: "#11171D"
+                            border.color: edgeNumberInput.activeFocus ? window.gold : window.line
+                        }
+                    }
+
+                    Button {
+                        Layout.fillWidth: true
+                        text: "تأیید شماره"
+                        onClicked: edgePickerPopup.chooseTypedEdge()
+                    }
+
+                    Text {
+                        Layout.fillWidth: true
+                        text: "یا از فهرست شماره‌ها انتخاب کن"
+                        color: window.muted
+                        font.pixelSize: 11
+                    }
+
+                    ListView {
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        clip: true
+                        model: meshView.edgeCount
+                        spacing: 3
+                        delegate: ItemDelegate {
+                            required property int index
+                            width: ListView.view.width
+                            text: "لبه شماره " + (index + 1)
+                            highlighted: index === meshView.selectedEdge
+                            onClicked: edgePickerPopup.chooseEdge(index)
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                Layout.fillWidth: true
+                Layout.fillHeight: false
+                Layout.preferredHeight: Math.max(360, window.height - 500)
+                Layout.minimumHeight: 320
+                radius: 14
+                color: "#0D1116"
+                border.color: window.line
+                clip: true
+
+                MeshView {
+                    id: meshView
+                    anchors.fill: parent
+                    anchors.margins: 1
+                }
+
+                Rectangle {
+                    anchors.left: parent.left
+                    anchors.top: parent.top
+                    anchors.margins: 10
+                    z: 5
+                    radius: 9
+                    color: "#CC171D24"
+                    border.color: "#806D5938"
+                    width: brandLabel.implicitWidth + 18
+                    height: 30
+                    Text {
+                        id: brandLabel
+                        anchors.centerIn: parent
+                        text: "SADI CNC  •  نسخه ۰٫۲"
+                        color: "#E6C98F"
+                        font.pixelSize: 10
+                        font.bold: true
+                        letterSpacing: 0.4
+                    }
+                }
+
+                // TapHandler keeps single-touch picking passive so a second
+                // finger can be promoted to a pinch gesture.
+                TapHandler {
+                    id: modelTapHandler
+                    acceptedButtons: Qt.LeftButton
+                    gesturePolicy: TapHandler.ReleaseWithinBounds
+
+                    onTapped: (eventPoint, button) => {
+                        const px = eventPoint.position.x - 1
+                        const py = eventPoint.position.y - 1
+                        if (window.edgeSelectionMode) {
+                            const edge = meshView.pickEdgeAt(px, py)
+                            selectedFaceInfo = ({})
+                            meshView.setSelectedTriangle(-1)
+                            if (edge >= 0) {
+                                selectedEdgeInfo = stepImporter.edgeInfoForIndex(edge)
+                                selectionHint = ""
+                                window.registerMeasurementTarget("edge", selectedEdgeInfo)
+                            } else {
+                                selectedEdgeInfo = ({})
+                                meshView.setSelectedEdge(-1)
+                                selectionHint = "لبه‌ای در محدوده لمس پیدا نشد؛ روی خط مرزی طلایی مدل ضربه بزن یا بزرگ‌نمایی کن."
+                            }
+                        } else {
+                            meshView.setSelectedEdge(-1)
+                            selectedEdgeInfo = ({})
+                            const tri = meshView.pickTriangleAt(px, py)
+                            selectedFaceInfo = tri >= 0 ? stepImporter.faceInfoForTriangle(tri) : ({})
+                            selectionHint = ""
+                            if (tri >= 0)
+                                window.registerMeasurementTarget("face", selectedFaceInfo)
+                        }
+                    }
+                }
+
+                // One-finger drag rotates the model. The Flickable is temporarily
+                // disabled while a finger is down inside this viewport.
+                DragHandler {
+                    id: modelDragHandler
+                    target: null
+                    acceptedButtons: Qt.LeftButton
+                    grabPermissions: PointerHandler.CanTakeOverFromAnything
+                                      | PointerHandler.ApprovesTakeOverByAnything
+                    property real startRotationX: 0
+                    property real startRotationY: 0
+
+                    onActiveChanged: {
+                        if (active) {
+                            startRotationX = meshView.rotationX
+                            startRotationY = meshView.rotationY
+                        }
+                    }
+                    onTranslationChanged: {
+                        if (!active)
+                            return
+                        meshView.rotationY = startRotationY + translation.x * 0.52
+                        meshView.rotationX = Math.max(-82, Math.min(82,
+                            startRotationX + translation.y * 0.52))
+                    }
+                }
+
+                // Two-finger pinch owns both touch points and cannot be stolen
+                // by the dialog's vertical Flickable.
+                PinchHandler {
+                    id: modelPinchHandler
+                    target: null
+                    minimumPointCount: 2
+                    maximumPointCount: 2
+                    grabPermissions: PointerHandler.CanTakeOverFromAnything
+                                      | PointerHandler.ApprovesTakeOverByAnything
+                    property real baseZoom: 1.0
+                    property real basePanX: 0.0
+                    property real basePanY: 0.0
+                    property real baseCentroidX: 0.0
+                    property real baseCentroidY: 0.0
+
+                    function updatePinchTransform() {
+                        if (!active)
+                            return
+
+                        const nextZoom = Math.max(0.45, Math.min(3.2, baseZoom * scale))
+                        const ratio = nextZoom / baseZoom
+                        const currentCentroidX = centroid.position.x - 1
+                        const currentCentroidY = centroid.position.y - 1
+
+                        // pan values are offsets from the viewport center, not
+                        // absolute screen coordinates. Keep the initial pinch
+                        // point anchored while also following centroid movement.
+                        const viewportCenterX = meshView.width * 0.5
+                        const viewportCenterY = meshView.height * 0.49
+                        const anchoredPanX = basePanX
+                            + (baseCentroidX - viewportCenterX - basePanX) * (1.0 - ratio)
+                        const anchoredPanY = basePanY
+                            + (baseCentroidY - viewportCenterY - basePanY) * (1.0 - ratio)
+
+                        meshView.zoomFactor = nextZoom
+                        meshView.panX = anchoredPanX + currentCentroidX - baseCentroidX
+                        meshView.panY = anchoredPanY + currentCentroidY - baseCentroidY
+                    }
+
+                    onActiveChanged: {
+                        if (active) {
+                            baseZoom = meshView.zoomFactor
+                            basePanX = meshView.panX
+                            basePanY = meshView.panY
+                            baseCentroidX = centroid.position.x - 1
+                            baseCentroidY = centroid.position.y - 1
+                        }
+                    }
+
+                    onScaleChanged: updatePinchTransform()
+                    onCentroidChanged: updatePinchTransform()
+                }
+            }
+
+            Rectangle {
+                Layout.fillWidth: true
+                Layout.preferredHeight: selectionDetailsColumn.implicitHeight + 20
+                radius: 12
+                color: "#171D24"
+                border.color: selectedEdgeInfo.edgeNumber || selectedFaceInfo.faceNumber ? window.gold : window.line
+                ColumnLayout {
+                    id: selectionDetailsColumn
+                    anchors.fill: parent
+                    anchors.margins: 10
+                    spacing: 4
+                    Text {
+                        Layout.fillWidth: true
+                        text: selectedEdgeInfo.edgeNumber
+                              ? "لبه انتخاب‌شده • شماره " + selectedEdgeInfo.edgeNumber
+                                + "\n" + (selectedEdgeInfo.edgeSummary || ("نوع: " + (selectedEdgeInfo.curveTypeLabel || "نامشخص")
+                                + " | طول: " + Number(selectedEdgeInfo.edgeLengthMm || 0).toFixed(3) + " mm"))
+                              : selectedFaceInfo.faceNumber ? "وجه انتخاب‌شده • شماره " + selectedFaceInfo.faceNumber
+                              : "انتخاب هندسه"
+                        color: window.gold; font.pixelSize: 12; font.bold: true
+                        wrapMode: Text.Wrap
+                    }
+                    Text {
+                        visible: !!selectedEdgeInfo.edgeNumber
+                        Layout.fillWidth: true
+                        text: "مرکز: X " + Number(selectedEdgeInfo.centerX).toFixed(2) + "  Y " + Number(selectedEdgeInfo.centerY).toFixed(2) + "  Z " + Number(selectedEdgeInfo.centerZ).toFixed(2) + " mm"
+                        color: window.muted; font.pixelSize: 10
+                        wrapMode: Text.Wrap
+                    }
+                    Text {
+                        visible: !!selectedFaceInfo.faceNumber
+                        Layout.fillWidth: true
+                        text: selectedFaceInfo.surfaceType + "  |  مساحت: " + Number(selectedFaceInfo.area).toFixed(3) + " mm²"
+                        color: "#E6E9EC"; font.pixelSize: 11
+                        wrapMode: Text.Wrap
+                    }
+                    Text {
+                        visible: !!selectedFaceInfo.faceNumber
+                        Layout.fillWidth: true
+                        text: "مرکز: X " + Number(selectedFaceInfo.centerX).toFixed(2) + "  Y " + Number(selectedFaceInfo.centerY).toFixed(2) + "  Z " + Number(selectedFaceInfo.centerZ).toFixed(2) + " mm"
+                        color: window.muted; font.pixelSize: 10
+                        wrapMode: Text.Wrap
+                    }
+                    Text {
+                        visible: !selectedEdgeInfo.edgeNumber && !selectedFaceInfo.faceNumber && !window.measurementMode && !window.circleMeasurementMode
+                        Layout.fillWidth: true
+                        text: window.selectionHint.length > 0 ? window.selectionHint
+                              : window.edgeSelectionMode ? "حالت انتخاب لبه فعال است؛ روی خط مرزی مدل ضربه بزن."
+                              : "حالت انتخاب وجه فعال است؛ روی سطح مدل ضربه بزن."
+                        color: window.muted; font.pixelSize: 10
+                        wrapMode: Text.Wrap
+                    }
+                }
+            }
+
+            Rectangle {
+                visible: window.measurementMode || window.circleMeasurementMode
+                Layout.fillWidth: true
+                Layout.preferredHeight: measurementStatusLabel.implicitHeight + 20
+                radius: 12
+                color: "#202A25"
+                border.color: window.gold
+                Text {
+                    id: measurementStatusLabel
+                    anchors.fill: parent
+                    anchors.margins: 10
+                    text: window.measurementStatus.length > 0
+                          ? window.measurementStatus
+                          : window.circleMeasurementMode
+                            ? "یک لبه دایره‌ای یا وجه استوانه‌ای را انتخاب کن."
+                            : window.measurementStart.valid
+                              ? "هندسه اول ثبت شده؛ هندسه دوم را انتخاب کن."
+                              : "برای شروع، یک وجه یا لبه را انتخاب کن."
+                    color: window.measurementResult.length > 0 ? "#B8D7BD" : window.gold
+                    font.pixelSize: 11
+                    wrapMode: Text.Wrap
+                    verticalAlignment: Text.AlignVCenter
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                Button {
+                    Layout.fillWidth: true
+                    implicitHeight: 40
+                    text: window.edgeSelectionMode ? "✓ انتخاب لبه" : "انتخاب لبه"
+                    highlighted: window.edgeSelectionMode
+                    onClicked: {
+                        window.edgeSelectionMode = true
+                        // Keep the model uncluttered; select edges using the number picker.
+                        meshView.showEdgeNumbers = false
+                        window.selectionHint = "حالت انتخاب لبه فعال شد؛ از فهرست شماره‌ها برای انتخاب استفاده کن."
+                        selectedFaceInfo = ({})
+                        selectedEdgeInfo = ({})
+                        meshView.setSelectedTriangle(-1)
+                        meshView.setSelectedEdge(-1)
+                    }
+                }
+                Button {
+                    Layout.fillWidth: true
+                    implicitHeight: 40
+                    text: !window.edgeSelectionMode ? "✓ انتخاب وجه" : "انتخاب وجه"
+                    highlighted: !window.edgeSelectionMode
+                    onClicked: {
+                        window.edgeSelectionMode = false
+                        meshView.showEdgeNumbers = false
+                        window.selectionHint = "حالت انتخاب وجه فعال شد؛ روی سطح مدل ضربه بزن."
+                        selectedFaceInfo = ({})
+                        selectedEdgeInfo = ({})
+                        meshView.setSelectedTriangle(-1)
+                        meshView.setSelectedEdge(-1)
+                    }
+                }
+            }
+
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 6
+
+                Button {
+                    text: "−"
+                    Layout.fillWidth: true
+                    implicitHeight: 42
+                    onClicked: meshView.zoomFactor = Math.max(0.45, meshView.zoomFactor - 0.15)
+                }
+                Text {
+                    text: Math.round(meshView.zoomFactor * 100) + "%"
+                    color: "#F0E4CC"
+                    font.pixelSize: 12
+                    Layout.minimumWidth: 42
+                    horizontalAlignment: Text.AlignHCenter
+                }
+                Button {
+                    text: "+"
+                    Layout.fillWidth: true
+                    implicitHeight: 42
+                    onClicked: meshView.zoomFactor = Math.min(3.2, meshView.zoomFactor + 0.15)
+                }
+                Button {
+                    text: "نمایش کامل مدل"
+                    Layout.fillWidth: true
+                    implicitHeight: 42
+                    onClicked: meshView.resetView()
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 6
+                Button {
+                    text: "←"
+                    Layout.fillWidth: true
+                    implicitHeight: 40
+                    onClicked: meshView.panX -= 24
+                }
+                Button {
+                    text: "↑"
+                    Layout.fillWidth: true
+                    implicitHeight: 40
+                    onClicked: meshView.panY -= 24
+                }
+                Button {
+                    text: "↓"
+                    Layout.fillWidth: true
+                    implicitHeight: 40
+                    onClicked: meshView.panY += 24
+                }
+                Button {
+                    text: "→"
+                    Layout.fillWidth: true
+                    implicitHeight: 40
+                    onClicked: meshView.panX += 24
+                }
+            }
+
+            Text {
+                Layout.fillWidth: true
+                text: "انتخاب لبه/وجه: لمس  •  چرخش: کشیدن با یک انگشت  •  زوم: باز و بسته کردن دو انگشت  •  جابه‌جایی: حرکت هم‌زمان دو انگشت"
+                color: window.muted
+                font.pixelSize: 10
+                horizontalAlignment: Text.AlignHCenter
+                wrapMode: Text.WordWrap
+            }
+            }
+        }
+
+        background: Rectangle {
+            color: "#101317"
+            radius: 0
+            border.width: 0
+        }
+    }
+
+
+    Dialog {
+        id: edgeDiagnosticsDialog
+        modal: true
+        anchors.centerIn: parent
+        width: Math.min(window.width - 28, 520)
+        height: Math.min(window.height - 90, 620)
+        title: "عیب‌یاب انتخاب لبه"
+        standardButtons: Dialog.Close
+
+        contentItem: ColumnLayout {
+            spacing: 10
+            Text {
+                Layout.fillWidth: true
+                text: "آزمون وضعیت STEP، اتصال هندسه، فهرست شماره‌ها و رسم برچسب‌ها"
+                color: "#C5CDD5"
+                wrapMode: Text.WordWrap
+                font.pixelSize: 11
+            }
+            TextArea {
+                id: edgeDiagnosticText
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                text: edgeDiagnosticReport
+                readOnly: true
+                selectByMouse: true
+                wrapMode: TextEdit.Wrap
+                color: "#E8E9EA"
+                background: Rectangle {
+                    color: "#11171D"
+                    radius: 8
+                    border.color: window.line
+                }
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Button {
+                    text: "بررسی دوباره"
+                    Layout.fillWidth: true
+                    onClicked: runEdgeDiagnostics()
+                }
+                Button {
+                    text: "تعمیر خودکار"
+                    Layout.fillWidth: true
+                    highlighted: true
+                    onClicked: repairEdgeSelection()
+                }
+            }
+            Text {
+                Layout.fillWidth: true
+                text: "اگر پس از تعمیر مشکل باقی ماند، از همین گزارش عکس بگیر و بفرست."
+                color: window.muted
+                font.pixelSize: 10
+                wrapMode: Text.WordWrap
+            }
+        }
+        background: Rectangle {
+            color: "#20262D"
+            radius: 14
+            border.color: window.gold
+        }
+    }
+
+    Dialog {
+        id: projectRequiredNotice
+        modal: true
+        anchors.centerIn: parent
+        title: "ابتدا پروژه را باز کن"
+        standardButtons: Dialog.Ok
+        contentItem: Text {
+            text: "برای ذخیره دائمی مدل سه‌بعدی، ابتدا یک پروژه جدید بساز یا یکی از پروژه‌های قبلی را باز کن."
+            color: "#E8E9EA"
+            wrapMode: Text.WordWrap
+        }
+        background: Rectangle {
+            color: "#20262D"
+            radius: 14
+            border.color: window.gold
+        }
+    }
+
+    QtDialogs.FileDialog {
+        id: stepFileDialog
+        title: "انتخاب فایل STEP"
+        fileMode: QtDialogs.FileDialog.OpenFile
+        nameFilters: ["STEP files (*.step *.stp)", "All files (*)"]
+
+        onAccepted: {
+            if (stepImporter.importStepForProject(selectedFile, activeProjectId)) {
+                // Attach imported geometry immediately; viewer setup must not depend
+                // on the separate project-metadata save succeeding.
+                meshView.setMesh(stepImporter.meshVertices)
+                meshView.setEdges(stepImporter.meshEdges)
+                meshView.setSelectedTriangle(-1)
+                meshView.setSelectedEdge(-1)
+                selectedFaceInfo = ({})
+                selectedEdgeInfo = ({})
+                if (projectStore.saveProjectModel(activeProjectId, stepImporter.savedFilePath,
+                                                  stepImporter.modelName, stepImporter.dimensions)) {
+                    viewerDialog.title = "نمایشگر سه‌بعدی — مدل ذخیره‌شده"
+                    const project = projectStore.openProject(activeProjectId)
+                    setActiveProject(project)
+                    refreshProjects()
+                    saveMessage.text = "مدل سه‌بعدی در پروژه ذخیره شد و پس از بستن برنامه قابل بازیابی است."
+                    saveNotice.open()
+                } else {
+                    saveMessage.text = "فایل وارد شد، اما ثبت مشخصات مدل در پروژه ناموفق بود. دوباره ذخیره را امتحان کن."
+                    saveNotice.open()
+                }
+            } else {
+                stepImportErrorDialog.open()
+            }
+        }
+    }
+
+    Dialog {
+        id: stepImportErrorDialog
+        modal: true
+        anchors.centerIn: parent
+        title: "خطا در واردکردن فایل"
+        standardButtons: Dialog.Ok
+        contentItem: Text {
+            text: stepImporter.errorMessage
+            color: "#E8E9EA"
+            wrapMode: Text.WordWrap
+            padding: 8
+        }
+        background: Rectangle {
+            color: "#20262D"
+            radius: 14
+            border.color: "#A65B55"
+        }
+    }
+
+}
+
