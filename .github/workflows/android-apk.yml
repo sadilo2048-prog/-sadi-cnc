@@ -119,10 +119,42 @@ jobs:
           echo "path=$APK_PATH" >> "$GITHUB_OUTPUT"
           ls -lh "$APK_PATH"
 
-      - name: Upload APK artifact
+      - name: Align and sign APK for test installation
+        id: sign
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUILD_TOOLS="$ANDROID_SDK_ROOT/build-tools/35.0.0"
+          ALIGNED_APK="$RUNNER_TEMP/sadi-cnc-aligned.apk"
+          SIGNED_APK="$RUNNER_TEMP/sadi-cnc-arm64-signed.apk"
+          KEYSTORE="$RUNNER_TEMP/sadi-cnc-test.keystore"
+          SIGNING_PASS="$(openssl rand -hex 24)"
+          echo "::add-mask::$SIGNING_PASS"
+          echo "SADI_TEST_SIGNING_PASS=$SIGNING_PASS" >> "$GITHUB_ENV"
+          "$BUILD_TOOLS/zipalign" -f -p 4 "${{ steps.apk.outputs.path }}" "$ALIGNED_APK"
+          keytool -genkeypair -noprompt -v \
+            -keystore "$KEYSTORE" \
+            -storetype PKCS12 \
+            -storepass "$SIGNING_PASS" \
+            -keypass "$SIGNING_PASS" \
+            -alias sadi-cnc-test \
+            -dname "CN=Sadi CNC Test" \
+            -keyalg RSA -keysize 2048 -validity 3650
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks "$KEYSTORE" \
+            --ks-type PKCS12 \
+            --ks-key-alias sadi-cnc-test \
+            --ks-pass env:SADI_TEST_SIGNING_PASS \
+            --key-pass env:SADI_TEST_SIGNING_PASS \
+            --out "$SIGNED_APK" "$ALIGNED_APK"
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$SIGNED_APK"
+          echo "path=$SIGNED_APK" >> "$GITHUB_OUTPUT"
+          ls -lh "$SIGNED_APK"
+
+      - name: Upload signed APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: sadi-cnc-android-arm64
-          path: ${{ steps.apk.outputs.path }}
+          name: sadi-cnc-android-arm64-signed
+          path: ${{ steps.sign.outputs.path }}
           if-no-files-found: error
           retention-days: 14
