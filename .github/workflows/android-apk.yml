@@ -1,0 +1,128 @@
+name: Sadi CNC Android APK
+
+on:
+  push:
+    branches:
+      - main
+      - 'build/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Checkout Sadi CNC
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK and NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018"
+
+      - name: Export Android NDK paths
+        run: |
+          echo "ANDROID_NDK_ROOT=$ANDROID_SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Checkout pinned OCCT source
+        uses: actions/checkout@v4
+        with:
+          repository: Open-Cascade-SAS/OCCT
+          ref: V8_0_1
+          path: third_party/occt-src
+
+      - name: Configure OCCT for Android arm64
+        run: |
+          cmake -S third_party/occt-src -B build-occt-android \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-26 \
+            -DANDROID_STL=c++_shared \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$GITHUB_WORKSPACE/occt-install" \
+            -DBUILD_LIBRARY_TYPE=Shared \
+            -DBUILD_MODULE_FoundationClasses=ON \
+            -DBUILD_MODULE_ModelingData=ON \
+            -DBUILD_MODULE_ModelingAlgorithms=ON \
+            -DBUILD_MODULE_Visualization=ON \
+            -DBUILD_MODULE_ApplicationFramework=ON \
+            -DBUILD_MODULE_DataExchange=ON \
+            -DBUILD_MODULE_Draw=OFF \
+            -DUSE_FREETYPE=OFF \
+            -DUSE_TK=OFF \
+            -DBUILD_USE_PCH=OFF \
+            -DBUILD_YACCLEX=OFF \
+            -DBUILD_GTEST=OFF \
+            -DBUILD_DOC_Overview=OFF \
+            -DBUILD_DOC_RefMan=OFF
+
+      - name: Build and install OCCT
+        run: |
+          cmake --build build-occt-android --parallel 4
+          cmake --install build-occt-android
+          mkdir -p occt-install/lib
+          cp "$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" occt-install/lib/
+          test -f occt-install/lib/libTKDESTEP.so
+          test -f occt-install/lib/libTKMesh.so
+          test -f occt-install/lib/libTKV3d.so
+          test -f occt-install/lib/libTKVCAF.so
+          test -d occt-install/include/opencascade
+          test -d occt-install/share/opencascade/resources
+
+      - name: Stage OCCT for the Android application
+        run: |
+          mkdir -p third_party/occt
+          cp -a occt-install/. third_party/occt/
+
+      - name: Install Qt 6 for Android
+        uses: jurplel/install-qt-action@v4.4.1
+        with:
+          version: "6.8.3"
+          host: all_os
+          target: android
+          arch: android_arm64_v8a
+          cache: true
+
+      - name: Configure Android build
+        run: |
+          qt-cmake -S . -B build-android \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-26 \
+            -DANDROID_SDK_ROOT="$ANDROID_SDK_ROOT" \
+            -DANDROID_NDK_ROOT="$ANDROID_NDK_ROOT"
+
+      - name: Build APK
+        run: cmake --build build-android --target apk --parallel 2
+
+      - name: Locate APK
+        id: apk
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK_PATH="$(find build-android -type f -name '*.apk' -print -quit)"
+          if [ -z "$APK_PATH" ]; then
+            echo "No APK was produced by the Qt Android deployment step."
+            find build-android -maxdepth 5 -type f | head -200
+            exit 1
+          fi
+          echo "path=$APK_PATH" >> "$GITHUB_OUTPUT"
+          ls -lh "$APK_PATH"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sadi-cnc-android-arm64
+          path: ${{ steps.apk.outputs.path }}
+          if-no-files-found: error
+          retention-days: 14
