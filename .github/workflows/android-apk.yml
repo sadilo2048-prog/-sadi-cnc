@@ -131,7 +131,6 @@ jobs:
           SIGNING_PASS="$(openssl rand -hex 24)"
           echo "::add-mask::$SIGNING_PASS"
           echo "SADI_TEST_SIGNING_PASS=$SIGNING_PASS" >> "$GITHUB_ENV"
-          export SADI_TEST_SIGNING_PASS="$SIGNING_PASS"
           "$BUILD_TOOLS/zipalign" -f -p 4 "${{ steps.apk.outputs.path }}" "$ALIGNED_APK"
           keytool -genkeypair -noprompt -v \
             -keystore "$KEYSTORE" \
